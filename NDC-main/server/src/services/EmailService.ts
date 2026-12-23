@@ -455,15 +455,30 @@ class EmailService {
       const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
       try {
-        const response = await fetch(appsScriptUrl, {
+        let response = await fetch(appsScriptUrl, {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'text/plain;charset=utf-8'
           },
           body: JSON.stringify(payload),
-          redirect: 'follow',
+          redirect: 'manual',
           signal: controller.signal
         });
+
+        // Google Apps Script responds to POST /exec with a 302 redirect to
+        // script.googleusercontent.com/macros/echo, which must be fetched via GET.
+        let redirectCount = 0;
+        while (response.status >= 300 && response.status < 400 && redirectCount < 5) {
+          const location = response.headers.get('location');
+          if (!location) break;
+          const nextUrl = new URL(location, response.url || appsScriptUrl).toString();
+          response = await fetch(nextUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: controller.signal
+          });
+          redirectCount++;
+        }
 
         clearTimeout(timeoutId);
 
@@ -476,7 +491,20 @@ class EmailService {
           try {
             result = JSON.parse(rawText);
           } catch {
-            result = { success: false, error: rawText.substring(0, 300) };
+            const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+            const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+            const cleanText = rawText
+              .replace(/<script[\s\S]*?<\/script>/gi, '')
+              .replace(/<style[\s\S]*?<\/style>/gi, '')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .substring(0, 300);
+            const isHtml = /<!doctype html|<html/i.test(rawText);
+            const errorMsg = isHtml
+              ? `Google Apps Script returned HTML instead of JSON (HTTP ${response.status}${title ? `, title: "${title}"` : ''}): ${cleanText || 'Verify deployment URL ends with /exec and Who has access is set to Anyone.'}`
+              : cleanText || `Unexpected non-JSON response (HTTP ${response.status})`;
+            result = { success: false, error: errorMsg };
           }
         }
 
