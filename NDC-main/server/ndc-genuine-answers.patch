@@ -1,0 +1,298 @@
+diff --git a/NDC-main/server/src/services/AiAssistantService.ts b/NDC-main/server/src/services/AiAssistantService.ts
+index 142c888..2c5fb29 100644
+--- a/NDC-main/server/src/services/AiAssistantService.ts
++++ b/NDC-main/server/src/services/AiAssistantService.ts
+@@ -361,6 +361,20 @@ export class AiAssistantService {
+       );
+     }
+ 
++    // 10.5 Factual requests are answered from the database only, never from model text
++    if (detectedIntent === 'DEPARTMENT_REPORT') {
++      return this.handleDepartmentReport(department, stats, lastMessage);
++    }
++    if (detectedIntent === 'VIEW_PENDING_DUES') {
++      return this.handleViewPendingDues(department);
++    }
++    if (contextUsn && !studentContext) {
++      return this.handleStudentLookup(null, contextUsn, department);
++    }
++    if (contextUsn && ['STUDENT_LOOKUP', 'READ_LAB_CLEARANCE'].includes(detectedIntent as string)) {
++      return this.handleStudentLookup(studentContext, contextUsn, department);
++    }
++
+     // 11. Conversational & Complex Operational Model Invocation with Safe Grounded Fallback
+     const systemPrompt = this.buildSystemPrompt({
+       userName: user.name,
+@@ -396,196 +410,45 @@ export class AiAssistantService {
+       parsed = null;
+     }
+ 
+-    // Validate structured model output as UNTRUSTED input
+-    if (parsed && typeof parsed === 'object') {
+-      const modelIntent = typeof parsed.intent === 'string' ? parsed.intent.toUpperCase() : null;
+-      const modelUsn = typeof parsed.usn === 'string' && /^[1-4][A-Z]{2}\d{2}[A-Z]{2}\d{3}$/i.test(parsed.usn.trim())
+-        ? parsed.usn.trim().toUpperCase()
+-        : contextUsn;
+-      let parsedNumericAmount: number | null = null;
+-      if (typeof parsed.amount === 'number' && !isNaN(parsed.amount) && parsed.amount > 0) {
+-        parsedNumericAmount = parsed.amount;
+-      } else if (typeof parsed.amount === 'string') {
+-        const cleaned = parsed.amount.replace(/[^0-9.]/g, '');
+-        if (cleaned.length > 0) {
+-          const num = parseFloat(cleaned);
+-          if (!isNaN(num) && num > 0) parsedNumericAmount = num;
+-        }
+-      }
+-      const modelAmount = parsedNumericAmount !== null ? parsedNumericAmount : extractedAmount;
+-      const modelReason = typeof parsed.reason === 'string' && parsed.reason.trim().length > 0
+-        ? parsed.reason.trim()
+-        : this.extractReasonFromText(lastMessage, modelUsn, modelAmount, department.code);
+-
+-      if (parsed.contradictionDetected || modelIntent === 'CONTRADICTORY') {
+-        return this.handleContradictory(lastMessage, department, studentContext, modelAmount, modelUsn);
+-      }
+-
+-      if (modelIntent === 'CANCEL_ACTION') {
+-        if (activeStagedToken) {
+-          await this.cancelAction(activeStagedToken.token, user.id, req.reqObj);
+-          return {
+-            reply: `The staged action has been cancelled. No changes were made to the database.`,
+-            actionRequired: null,
+-            suggestions: [`Show pending dues in ${department.name}`, `Show ${department.name} clearance summary`]
+-          };
+-        }
+-      }
+-
+-      if (modelIntent === 'EDIT_ACTION') {
+-        if (activeStagedToken) {
+-          return this.handleEditStagedAction(
+-            lastMessage,
+-            activeStagedToken,
+-            stagedPayload,
+-            modelAmount,
+-            department,
+-            user
+-          );
+-        } else if (modelUsn) {
+-          return this.handleOperationalMutation(
+-            'MARK_DUE',
+-            modelUsn,
+-            modelAmount,
+-            modelReason,
+-            labName,
+-            department,
+-            user,
+-            studentContext
+-          );
+-        }
+-      }
+-
+-      const hasValidModelReply =
+-        typeof parsed.reply === 'string' &&
+-        parsed.reply.trim().length > 0 &&
+-        !parsed.reply.includes('Understood. Processing');
+-
+-      if (modelIntent === 'ADD_DUE') {
+-        if (WorkflowStateMachine.isStatisticalInquiry(lastMessage) || detectedIntent === 'DEPARTMENT_REPORT') {
+-          if (hasValidModelReply) {
+-            return {
+-              reply: parsed.reply,
+-              actionRequired: null,
+-              suggestions: this.generateSuggestions(stats, studentContext, department.name, department.code)
+-            };
+-          }
+-          return this.handleDepartmentReport(department, stats, lastMessage);
+-        }
+-
+-        return this.handleOperationalMutation(
+-          'MARK_DUE',
+-          modelUsn,
+-          modelAmount,
+-          modelReason,
+-          labName,
+-          department,
+-          user,
+-          studentContext
+-        );
+-      }
+-
+-      if (modelIntent === 'CLEAR_LAB' || modelIntent === 'CLEAR_DUE') {
+-        if (WorkflowStateMachine.isStatisticalInquiry(lastMessage) || detectedIntent === 'DEPARTMENT_REPORT') {
+-          if (hasValidModelReply) {
+-            return {
+-              reply: parsed.reply,
+-              actionRequired: null,
+-              suggestions: this.generateSuggestions(stats, studentContext, department.name, department.code)
+-            };
+-          }
+-          return this.handleDepartmentReport(department, stats, lastMessage);
+-        }
+-
+-        return this.handleOperationalMutation(
+-          'CLEAR_DUE',
+-          modelUsn,
+-          0,
+-          modelReason,
+-          labName,
+-          department,
+-          user,
+-          studentContext
+-        );
+-      }
+-
+-      if ((modelIntent === 'READ_LAB_CLEARANCE' || modelIntent === 'SEARCH_STUDENT' || modelIntent === 'STUDENT_LOOKUP') && modelUsn) {
+-        const resolvedStudentCtx = studentContext || (await this.getStudentDetailContext(modelUsn, department.id));
+-        if (hasValidModelReply) {
+-          return {
+-            reply: parsed.reply,
+-            actionRequired: null,
+-            suggestions: this.generateSuggestions(stats, resolvedStudentCtx, department.name, department.code)
+-          };
+-        }
+-        return this.handleStudentLookup(resolvedStudentCtx, modelUsn, department);
+-      }
+-
+-      if (modelIntent === 'LIST_PENDING_DUES' || modelIntent === 'VIEW_PENDING_DUES') {
+-        if (hasValidModelReply) {
+-          return {
+-            reply: parsed.reply,
+-            actionRequired: null,
+-            suggestions: this.generateSuggestions(stats, studentContext, department.name, department.code)
+-          };
+-        }
+-        if (WorkflowStateMachine.isStatisticalInquiry(lastMessage) || detectedIntent === 'DEPARTMENT_REPORT') {
+-          return this.handleDepartmentReport(department, stats, lastMessage);
+-        }
+-        return this.handleViewPendingDues(department);
+-      }
+-
+-      if (modelIntent === 'DEPARTMENT_REPORT' || modelIntent === 'LIST_RECORDS') {
+-        if (hasValidModelReply) {
+-          return {
+-            reply: parsed.reply,
+-            actionRequired: null,
+-            suggestions: this.generateSuggestions(stats, studentContext, department.name, department.code)
+-          };
+-        }
+-        return this.handleDepartmentReport(department, stats, lastMessage);
+-      }
++    // The model only classifies the request. Its reply text, USN, amount and
++    // reason are never shown or used: all facts come from the database and all
++    // action values come from what the officer typed.
++    const modelIntent = typeof parsed?.intent === 'string' ? parsed.intent.toUpperCase() : null;
++    const typedReason = turnState.reason || this.extractReasonFromText(lastMessage, contextUsn, extractedAmount, department.code);
+ 
+-      if (modelIntent === 'OUT_OF_SCOPE') {
+-        return {
+-          reply:
+-            parsed.reply ||
+-            `I am the NDC Clearance Assistant for Malnad College of Engineering (MCE). I can only assist with student No Due clearance operations, checking dues, recording or clearing departmental dues, and clearance reports. I cannot assist with topics outside this scope. How can I help you with your clearance desk today?`,
+-          actionRequired: null,
+-          suggestions: this.generateSuggestions(stats, studentContext, department.name, department.code)
+-        };
+-      }
+-
+-      if (modelIntent === 'CLARIFICATION_NEEDED' || parsed.clarificationQuestion) {
+-        return {
+-          reply: parsed.clarificationQuestion || parsed.reply,
+-          actionRequired: null,
+-          suggestions: this.generateSuggestions(stats, studentContext, department.name, department.code)
+-        };
+-      }
+-
+-      if (hasValidModelReply) {
+-        return {
+-          reply: parsed.reply,
+-          actionRequired: null,
+-          suggestions: this.generateSuggestions(stats, studentContext, department.name, department.code)
+-        };
+-      }
++    if (parsed?.contradictionDetected || modelIntent === 'CONTRADICTORY') {
++      return this.handleContradictory(lastMessage, department, studentContext, extractedAmount, contextUsn);
+     }
+-
+-    // 12. Grounded Fallback Response when LLM is unconfigured, rate-limited, or returns unparsable output
+-    if (detectedIntent === 'DEPARTMENT_REPORT') {
+-      return this.handleDepartmentReport(department, stats, lastMessage);
++    if (modelIntent === 'CANCEL_ACTION' && activeStagedToken) {
++      await this.cancelAction(activeStagedToken.token, user.id, req.reqObj);
++      return { reply: 'The staged action has been cancelled. No changes were made to the database.', actionRequired: null };
+     }
+-    if (detectedIntent === 'VIEW_PENDING_DUES') {
++    if (modelIntent === 'EDIT_ACTION' && activeStagedToken) {
++      return this.handleEditStagedAction(lastMessage, activeStagedToken, stagedPayload, extractedAmount, department, user);
++    }
++    if (modelIntent === 'ADD_DUE') {
++      return this.handleOperationalMutation('MARK_DUE', contextUsn, extractedAmount, typedReason, labName, department, user, studentContext);
++    }
++    if (modelIntent === 'CLEAR_LAB' || modelIntent === 'CLEAR_DUE') {
++      return this.handleOperationalMutation('CLEAR_DUE', contextUsn, 0, typedReason, labName, department, user, studentContext);
++    }
++    if (modelIntent === 'LIST_PENDING_DUES' || modelIntent === 'VIEW_PENDING_DUES') {
+       return this.handleViewPendingDues(department);
+     }
+-    if (
+-      (detectedIntent === 'STUDENT_LOOKUP' || (detectedIntent as any) === 'READ_LAB_CLEARANCE') &&
+-      contextUsn
+-    ) {
+-      return this.handleStudentLookup(studentContext, contextUsn, department);
++    if (modelIntent === 'DEPARTMENT_REPORT' || modelIntent === 'LIST_RECORDS') {
++      return this.handleDepartmentReport(department, stats, lastMessage);
+     }
++    if (['READ_LAB_CLEARANCE', 'SEARCH_STUDENT', 'STUDENT_LOOKUP'].includes(modelIntent || '')) {
++      if (studentContext) {
++        return this.handleStudentLookup(studentContext, studentContext.usn, department);
++      }
++      return { reply: 'I could not find that student in the records. Please give the full USN.', actionRequired: null };
++    }
++    if (modelIntent === 'OUT_OF_SCOPE') {
++      return { reply: AiSecurityGuard.DEFAULT_OUT_OF_SCOPE_REFUSAL, actionRequired: null };
++    }
++
++    // 12. Anything unclassified gets live desk figures, never model prose
+     return this.buildGroundedGeneralReply(department, stats, studentContext, lastMessage);
+   }
+ 
+diff --git a/NDC-main/server/src/services/GeminiService.ts b/NDC-main/server/src/services/GeminiService.ts
+index f327a43..3a44f2f 100644
+--- a/NDC-main/server/src/services/GeminiService.ts
++++ b/NDC-main/server/src/services/GeminiService.ts
+@@ -250,9 +250,13 @@ export class GeminiService {
+   public static async analyzeDocument(options: GeminiVisionOptions): Promise<string> {
+     const apiKey = this.getApiKey();
+ 
+-    if (!this.isConfigured() || options.testHint === '__FORCE_MOCK__') {
++    const allowMock = process.env.ALLOW_AI_MOCK === 'true';
++    if (allowMock && (!this.isConfigured() || options.testHint === '__FORCE_MOCK__')) {
+       return this.mockVisionResponse(options);
+     }
++    if (!this.isConfigured()) {
++      throw new Error('Logbook scanning is unavailable: GEMINI_API_KEY is not configured.');
++    }
+ 
+     const candidateModels = this.getCandidateModels();
+     const contents = [
+@@ -327,8 +331,9 @@ export class GeminiService {
+       }
+     }
+ 
+-    console.error('[GeminiService] All vision models exhausted for analyzeDocument. Falling back to local OCR parser. Last error:', lastError?.message);
+-    return this.mockVisionResponse(options);
++    console.error('[GeminiService] All vision models failed. Last error:', lastError?.message);
++    if (allowMock) return this.mockVisionResponse(options);
++    throw new Error('Could not read this logbook right now. No entries were extracted. Please try again.');
+   }
+ 
+   /**
+diff --git a/NDC-main/server/src/services/ai/WorkflowStateMachine.ts b/NDC-main/server/src/services/ai/WorkflowStateMachine.ts
+index 5e62497..e74eadc 100644
+--- a/NDC-main/server/src/services/ai/WorkflowStateMachine.ts
++++ b/NDC-main/server/src/services/ai/WorkflowStateMachine.ts
+@@ -85,6 +85,7 @@ export class WorkflowStateMachine {
+     let contextUsn = currentUsn;
+     if (!contextUsn) {
+       for (let i = messages.length - 2; i >= 0; i--) {
++        if (messages[i].role !== 'user') continue;
+         const u = this.extractUsn(messages[i].content);
+         if (u) {
+           contextUsn = u;

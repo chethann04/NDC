@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import api from '../../services/api';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -57,6 +57,8 @@ export const CentralLibraryClearance: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'PENDING' | 'DUE' | 'CLEARED' | 'ALL'>('PENDING');
   const [selectedBranch, setSelectedBranch] = useState<string>('ALL');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const fetchRequestIdRef = useRef(0);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkClearing, setBulkClearing] = useState(false);
   const [bulkResult, setBulkResult] = useState<{ cleared: number; message?: string } | null>(null);
@@ -100,7 +102,8 @@ export const CentralLibraryClearance: React.FC = () => {
     resolveLibraryDept();
   }, []);
 
-  const fetchClearances = async () => {
+  const fetchClearances = useCallback(async () => {
+    const requestId = ++fetchRequestIdRef.current;
     try {
       setLoading(true);
       const [statsRes, listRes] = await Promise.all([
@@ -108,35 +111,40 @@ export const CentralLibraryClearance: React.FC = () => {
         api.get('/ndc/officer/clearances', {
           params: {
             status: activeTab === 'ALL' ? undefined : activeTab,
-            search: search.trim() || undefined,
+            search: debouncedSearch.trim() || undefined,
             studentDepartmentId: selectedBranch === 'ALL' ? undefined : selectedBranch,
             limit: 200
           }
         })
       ]);
 
+      if (requestId !== fetchRequestIdRef.current) return;
+
       if (statsRes.data?.data) {
         setStats(statsRes.data.data);
       }
       setClearances(listRes.data?.data || []);
     } catch (err: any) {
+      if (requestId !== fetchRequestIdRef.current) return;
       console.error('[CentralLibrary] Fetch error:', err);
     } finally {
-      setLoading(false);
+      if (requestId === fetchRequestIdRef.current) {
+        setLoading(false);
+      }
     }
-  };
+  }, [activeTab, selectedBranch, debouncedSearch]);
 
-  useEffect(() => {
-    fetchClearances();
-  }, [activeTab, selectedBranch]);
-
-  // Debounced search
+  // Debounce search input without triggering stale closures
   useEffect(() => {
     const handler = setTimeout(() => {
-      fetchClearances();
+      setDebouncedSearch(search);
     }, 350);
     return () => clearTimeout(handler);
   }, [search]);
+
+  useEffect(() => {
+    fetchClearances();
+  }, [fetchClearances]);
 
   // Listen for clearance mutations triggered globally (e.g. from Navbar AI or Scanner modal)
   useEffect(() => {
@@ -145,7 +153,7 @@ export const CentralLibraryClearance: React.FC = () => {
     };
     window.addEventListener('ndc_clearance_updated', onClearanceUpdated);
     return () => window.removeEventListener('ndc_clearance_updated', onClearanceUpdated);
-  }, []);
+  }, [fetchClearances]);
 
 
   const handleSelectAll = (e: React.ChangeEvent<HTMLInputElement>) => {
