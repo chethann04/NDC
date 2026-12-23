@@ -189,6 +189,16 @@ export class HybridAIService {
     }
 
     // 6. Invalid client request (HTTP 400) - Bad prompt or parameter bug; DO NOT mask with fallback
+    // Exception: Groq's json_validate_failed is a model output formatting failure, not a bad request.
+    if (error?.errorCode === 'json_validate_failed' || /json_validate_failed/i.test(rawMessage)) {
+      return {
+        isFallbackEligible: true,
+        category: 'INVALID_RESPONSE',
+        safeMessage: 'Model failed JSON schema validation (json_validate_failed)',
+        statusCode: 400
+      };
+    }
+
     if (status === 400 || /bad request|invalid request/i.test(rawMessage)) {
       return {
         isFallbackEligible: false,
@@ -318,8 +328,8 @@ export class HybridAIService {
     const controller = new AbortController();
     const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
 
-    try {
-      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    const sendGroqRequest = async (useStrictJsonFormat: boolean): Promise<Response> => {
+      return fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -331,19 +341,48 @@ export class HybridAIService {
           messages,
           temperature: options.temperature ?? 0.1,
           max_tokens: 2048,
-          ...(options.jsonMode ? { response_format: { type: 'json_object' } } : {})
+          ...(useStrictJsonFormat ? { response_format: { type: 'json_object' } } : {})
         }),
         signal: controller.signal
       });
+    };
+
+    try {
+      let response = await sendGroqRequest(!!options.jsonMode);
 
       if (!response.ok) {
-        // Safe error creation: extract request ID if present, but NEVER attach response body
+        // Safely inspect only the structured error code (never attach/log full body or prompts)
         const upstreamReqId = response.headers.get('x-request-id') || requestId;
-        const err: any = new Error(`Groq HTTP ${response.status}`);
-        err.status = response.status;
-        err.statusCode = response.status;
-        err.requestId = upstreamReqId;
-        throw err;
+        let errorCode: string | undefined;
+        if (response.status === 400) {
+          try {
+            const errBody = await response.json();
+            if (typeof errBody?.error?.code === 'string') {
+              errorCode = errBody.error.code;
+            }
+          } catch {
+            // ignore unparseable error body
+          }
+        }
+
+        // Groq returns 400 json_validate_failed when Qwen emits thinking tags/markdown in strict json_object mode.
+        // Retry once without strict response_format so we can strip fences/thinking tags and parse locally.
+        if (response.status === 400 && errorCode === 'json_validate_failed' && options.jsonMode) {
+          console.warn(`[HybridAIService] Groq json_validate_failed (Request ID: ${upstreamReqId}). Retrying without strict response_format.`);
+          response = await sendGroqRequest(false);
+        }
+
+        if (!response.ok) {
+          const finalReqId = response.headers.get('x-request-id') || upstreamReqId;
+          const err: any = new Error(
+            errorCode ? `Groq HTTP ${response.status} (${errorCode})` : `Groq HTTP ${response.status}`
+          );
+          err.status = response.status;
+          err.statusCode = response.status;
+          err.errorCode = errorCode;
+          err.requestId = finalReqId;
+          throw err;
+        }
       }
 
       let responseText = '';
@@ -373,11 +412,17 @@ export class HybridAIService {
 
       const trimmed = rawContent.trim();
 
-      // If JSON mode was requested, validate that the output is syntactically parseable
+      // If JSON mode was requested, strip any reasoning tags or code fences and validate JSON syntax
       if (options.jsonMode) {
-        const cleanJson = trimmed.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+        const cleanJson = trimmed
+          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
         try {
           JSON.parse(cleanJson);
+          return cleanJson;
         } catch {
           const err: any = new Error('invalid json response from model');
           err.category = 'INVALID_RESPONSE';
